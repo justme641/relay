@@ -108,7 +108,7 @@ async function srcBooks(isbn, dbg) {
   let cover = metaContent(p.text, 'og:image');
   if (cover) cover = absUrl(cover, pUrl);
   // 確認是同一本書：頁面文字要含此 ISBN
-  if (txt.indexOf(isbn) < 0) dbg.isbnNotOnPage = true;
+  if (txt.indexOf(isbn) < 0) { dbg.isbnNotOnPage = true; throw new Error('商品頁的 ISBN 對不上，已略過以免帶入錯誤資料'); }
   return {
     title, author: pick(txt, ['作者']), translator: pick(txt, ['譯者']),
     publisher: pick(txt, ['出版社']), pubdate: normDate(pick(txt, ['出版日期'])), cover, link: pUrl
@@ -121,32 +121,39 @@ async function srcTaaze(isbn, dbg) {
     'https://www.taaze.tw/rwd_searchResult.html?keyType%5B%5D=0&keyword%5B%5D=' + isbn,
     'https://www.taaze.tw/search_go.html?keyType%5B%5D=0&keyword%5B%5D=' + isbn
   ];
-  let pid = '';
+  const pids = [];
   for (const u of urls) {
     try {
       const s = await getInsecure(u);
       dbg['search_' + urls.indexOf(u)] = s.status;
-      const m = s.text.match(/products\/(\d{10,12})\.html/) || s.text.match(/[?&](?:pid|sc)=(\d{10,12})/);
-      if (m) { pid = m[1]; break; }
+      for (const m of s.text.matchAll(/products\/(\d{10,12})\.html|[?&](?:pid|sc)=(\d{10,12})/g)) {
+        const id = m[1] || m[2];
+        if (id && pids.indexOf(id) < 0) pids.push(id);
+      }
+      if (!pids.length) dbg.snippet = textify(s.text).slice(0, 200);
     } catch (e) { dbg['search_' + urls.indexOf(u) + '_err'] = String(e.message || e); }
+    if (pids.length) break;
   }
-  if (!pid) throw new Error('搜尋結果找不到商品代碼（無此書、頁面改版或需前端執行才有結果）');
-  const pUrl = 'https://www.taaze.tw/products/' + pid + '.html';
-  dbg.product = pUrl;
-  const p = await getInsecure(pUrl);
-  dbg.productStatus = p.status;
-  if (!p.ok) throw new Error('商品頁 HTTP ' + p.status);
-  const txt = textify(p.text);
-  let title = cleanTitle(metaContent(p.text, 'og:title'));
-  let cover = metaContent(p.text, 'og:image');
-  if (cover) cover = absUrl(cover, pUrl);
-  // 讀冊封面備援（網址規則來自站上圖片連結，若失效會自動退回色塊）
-  if (!cover) cover = 'https://media.taaze.tw/showLargeImage.html?sc=' + pid + '&height=400&width=310';
-  if (txt.indexOf(isbn) < 0) dbg.isbnNotOnPage = true;
-  return {
-    title, author: pick(txt, ['作者']), translator: pick(txt, ['譯者']),
-    publisher: pick(txt, ['出版社']), pubdate: normDate(pick(txt, ['出版日期', '出版日'])), cover, link: pUrl
-  };
+  dbg.pids = pids.slice(0, 6);
+  if (!pids.length) throw new Error('搜尋結果找不到商品連結（結果可能由前端載入，或此書不在讀冊）');
+  // 搜尋頁可能夾帶推薦商品，所以逐一檢查商品頁，只接受頁面上真的出現這個 ISBN 的
+  for (const pid of pids.slice(0, 5)) {
+    const pUrl = 'https://www.taaze.tw/products/' + pid + '.html';
+    let p;
+    try { p = await getInsecure(pUrl); } catch (e) { continue; }
+    if (!p.ok) continue;
+    const txt = textify(p.text);
+    if (txt.indexOf(isbn) < 0) continue;
+    dbg.product = pUrl;
+    let cover = metaContent(p.text, 'og:image');
+    if (cover) cover = absUrl(cover, pUrl);
+    if (!cover) cover = 'https://media.taaze.tw/showProdImage.html?sc=' + pid + '&width=200&height=283';
+    return {
+      title: cleanTitle(metaContent(p.text, 'og:title')), author: pick(txt, ['作者']), translator: pick(txt, ['譯者']),
+      publisher: pick(txt, ['出版社']), pubdate: normDate(pick(txt, ['出版日期', '出版日'])), cover, link: pUrl
+    };
+  }
+  throw new Error('搜尋結果裡沒有這本書的商品頁（ISBN 對不上，已略過以免帶入錯誤資料）');
 }
 
 /* ---------- 國家圖書館 全國新書資訊網（需要 session cookie，手動追蹤轉址）---------- */
