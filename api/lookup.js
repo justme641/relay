@@ -65,6 +65,31 @@ function cleanTitle(t) {
     .replace(/^\s*(博客來|TAAZE)[^：:]*[：:]\s*/i, '').trim();
 }
 
+// 讀冊的網站憑證鏈不完整（缺中繼憑證），Node 預設會拒絕連線，所以只有讀冊這個來源略過憑證驗證。
+// 只用於讀取公開的書目網頁，不送出任何帳號或密碼；若不想這樣做，把 srcTaaze 裡的 getInsecure 改回 get 即可。
+const https = require('https');
+function getInsecure(url, hops) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    if (u.hostname !== 'www.taaze.tw') return reject(new Error('不允許的網站'));
+    const req = https.request({
+      hostname: u.hostname, port: 443, path: u.pathname + u.search, method: 'GET', rejectUnauthorized: false, timeout: TIMEOUT,
+      headers: { 'User-Agent': UA, 'Accept': 'text/html,application/xhtml+xml', 'Accept-Language': 'zh-TW,zh;q=0.9', 'Accept-Encoding': 'identity' }
+    }, res => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && (hops || 0) < 4) {
+        res.resume();
+        return resolve(getInsecure(new URL(res.headers.location, url).toString(), (hops || 0) + 1));
+      }
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, url, text: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('timeout', () => req.destroy(new Error('逾時')));
+    req.on('error', e => reject(new Error(e.code || e.message)));
+    req.end();
+  });
+}
+
 /* ---------- 博客來 ---------- */
 async function srcBooks(isbn, dbg) {
   const s = await get('https://search.books.com.tw/search/query/key/' + isbn + '/cat/all');
@@ -99,7 +124,7 @@ async function srcTaaze(isbn, dbg) {
   let pid = '';
   for (const u of urls) {
     try {
-      const s = await get(u);
+      const s = await getInsecure(u);
       dbg['search_' + urls.indexOf(u)] = s.status;
       const m = s.text.match(/products\/(\d{10,12})\.html/) || s.text.match(/[?&](?:pid|sc)=(\d{10,12})/);
       if (m) { pid = m[1]; break; }
@@ -108,7 +133,7 @@ async function srcTaaze(isbn, dbg) {
   if (!pid) throw new Error('搜尋結果找不到商品代碼（無此書、頁面改版或需前端執行才有結果）');
   const pUrl = 'https://www.taaze.tw/products/' + pid + '.html';
   dbg.product = pUrl;
-  const p = await get(pUrl);
+  const p = await getInsecure(pUrl);
   dbg.productStatus = p.status;
   if (!p.ok) throw new Error('商品頁 HTTP ' + p.status);
   const txt = textify(p.text);
@@ -164,6 +189,16 @@ function nclDate(s) {
   const mm = String(m[2]).padStart(2, '0');
   return m[3] ? y + '-' + mm + '-' + String(m[3]).padStart(2, '0') : y + '-' + mm;
 }
+function nclTitle(t) { return String(t || '').replace(/\s*=\s*.*$/, '').trim(); }            // 去掉「= 英文並列書名」
+function nclPeople(raw) {
+  const s = String(raw || '').replace(/\s*\([A-Za-z][^()]*\)/g, '').replace(/\s*（[A-Za-z][^（）]*）/g, '');
+  const au = [], tr = [];
+  s.split(/\s*[;；]\s*/).map(x => x.trim()).filter(Boolean).forEach(p => {
+    if (/(譯者|譯)$/.test(p)) tr.push(p.replace(/(譯者|譯)$/, '').trim());
+    else au.push(p.replace(/(編著|主編|合著|著)$/, '').trim());
+  });
+  return { author: au.filter(Boolean).join('、'), translator: tr.filter(Boolean).join('、') };
+}
 async function srcNcl(isbn, dbg) {
   const url = 'https://isbn.ncl.edu.tw/NEW_ISBNNet/H30_SearchBooks.php?Pact=Search&Pval=' + encodeURIComponent(isbn);
   const r = await getWithCookies(url, dbg);
@@ -192,8 +227,9 @@ async function srcNcl(isbn, dbg) {
     if (im && !/no_cover/i.test(im[1])) cover = absUrl(decode(im[1]), r.url);
   }
   dbg.head = head;
+  const ppl = nclPeople(txt('作者'));
   return {
-    title: txt('書名'), author: txt('作者'), translator: '',
+    title: nclTitle(txt('書名')), author: ppl.author, translator: ppl.translator,
     publisher: txt('出版者') || txt('出版社'), pubdate: nclDate(txt('日期')), cover, link: url
   };
 }
