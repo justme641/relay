@@ -19,6 +19,9 @@ async function get(url, extra) {
     });
     const text = await r.text();
     return { ok: r.ok, status: r.status, url: r.url, text };
+  } catch (e) {
+    const c = e && e.cause ? ' (' + (e.cause.code || e.cause.message || e.cause) + ')' : '';
+    throw new Error(String((e && e.message) || e) + c);
   } finally { clearTimeout(t); }
 }
 
@@ -121,31 +124,77 @@ async function srcTaaze(isbn, dbg) {
   };
 }
 
-/* ---------- 國家圖書館 ISBN 書目資訊網 ---------- */
-async function srcNcl(isbn, dbg) {
-  const urls = [
-    'https://isbn.ncl.edu.tw/NEW_ISBNNet/H30_SearchBooks.php?&Pact=Search&FO_SearchField0=ISBN&FO_SearchValue0=' + isbn + '&FO_Match0=0',
-    'https://isbn.ncl.edu.tw/NEW_ISBNNet/main_DisplayResults.php?&Pact=DisplayAll4Simple&FO_SearchField0=ISBN&FO_SearchValue0=' + isbn
-  ];
-  let found = null, last = '';
-  for (const u of urls) {
+/* ---------- 國家圖書館 全國新書資訊網（需要 session cookie，手動追蹤轉址）---------- */
+async function getWithCookies(url, dbg) {
+  const jar = {};
+  let cur = url;
+  for (let i = 0; i < 6; i++) {
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), TIMEOUT);
+    let r;
     try {
-      const r = await get(u);
-      dbg['try_' + urls.indexOf(u)] = r.status;
-      if (!r.ok) { last = 'HTTP ' + r.status; continue; }
-      const txt = textify(r.text);
-      if (txt.indexOf(isbn) >= 0 || txt.indexOf(isbn.replace(/^(\d{3})(\d)(\d{4})(\d{4})(\d)$/, '$1-$2-$3-$4-$5')) >= 0) {
-        const title = pick(txt, ['書名']);
-        if (title) { found = { txt, url: u, title }; break; }
-      }
-      last = '頁面沒有可辨識的書目欄位';
-    } catch (e) { last = String(e.message || e); }
+      const h = { 'User-Agent': UA, 'Accept': 'text/html,application/xhtml+xml', 'Accept-Language': 'zh-TW,zh;q=0.9' };
+      const ck = Object.entries(jar).map(([k, v]) => k + '=' + v).join('; ');
+      if (ck) h.Cookie = ck;
+      r = await fetch(cur, { signal: ac.signal, redirect: 'manual', headers: h });
+    } catch (e) {
+      const c = e && e.cause ? ' (' + (e.cause.code || e.cause.message || e.cause) + ')' : '';
+      throw new Error(String((e && e.message) || e) + c);
+    } finally { clearTimeout(t); }
+    let sc = [];
+    if (typeof r.headers.getSetCookie === 'function') sc = r.headers.getSetCookie();
+    else if (r.headers.get('set-cookie')) sc = String(r.headers.get('set-cookie')).split(/,(?=\s*[^;,]+=)/);
+    sc.forEach(c => { const m = String(c).match(/^\s*([^=;\s]+)=([^;]*)/); if (m) jar[m[1]] = m[2]; });
+    dbg['hop' + i] = r.status;
+    if (r.status >= 300 && r.status < 400) {
+      const loc = r.headers.get('location');
+      if (!loc) throw new Error('轉址缺少 Location');
+      cur = new URL(loc, cur).toString();
+      continue;
+    }
+    return { ok: r.ok, status: r.status, url: cur, text: await r.text() };
   }
-  if (!found) throw new Error(last || '查無資料');
-  const t = found.txt;
+  throw new Error('轉址次數過多');
+}
+function nclDate(s) {
+  s = String(s || '').trim();
+  const m = s.match(/(\d{2,4})\s*[\/.\-年]\s*(\d{1,2})(?:\s*[\/.\-月]\s*(\d{1,2}))?/);
+  if (!m) return normDate(s);
+  let y = +m[1]; if (y < 1000) y += 1911;                 // 民國年轉西元
+  const mm = String(m[2]).padStart(2, '0');
+  return m[3] ? y + '-' + mm + '-' + String(m[3]).padStart(2, '0') : y + '-' + mm;
+}
+async function srcNcl(isbn, dbg) {
+  const url = 'https://isbn.ncl.edu.tw/NEW_ISBNNet/H30_SearchBooks.php?Pact=Search&Pval=' + encodeURIComponent(isbn);
+  const r = await getWithCookies(url, dbg);
+  dbg.status = r.status;
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const cnt = r.text.match(/找到\s*(\d+)\s*筆/);
+  if (cnt) dbg.count = +cnt[1];
+  if (cnt && +cnt[1] === 0) return null;
+  const tm = r.text.match(/<table[^>]*table-searchbooks[^>]*>([\s\S]*?)<\/table>/i);
+  if (!tm) { dbg.snippet = textify(r.text).slice(0, 300); throw new Error('找不到書目表格（頁面改版或需要登入）'); }
+  const rows = [...tm[1].matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)].map(x => x[1]);
+  let head = null, data = null;
+  for (const row of rows) {
+    const ths = [...row.matchAll(/<th[^>]*>([\s\S]*?)<\/th>/gi)].map(x => textify(x[1]));
+    const tds = [...row.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)].map(x => x[1]);
+    if (ths.length && !head) head = ths;
+    else if (tds.length && !data) data = tds;
+  }
+  if (!head || !data) { dbg.rows = rows.length; throw new Error('表格沒有可辨識的欄位'); }
+  const col = name => head.findIndex(h => h.indexOf(name) >= 0);
+  const txt = name => { const i = col(name); return i >= 0 && data[i] != null ? textify(data[i]) : ''; };
+  let cover = '';
+  const ci = col('封面');
+  if (ci >= 0 && data[ci]) {
+    const im = data[ci].match(/<img[^>]+src=["']([^"']+)["']/i);
+    if (im && !/no_cover/i.test(im[1])) cover = absUrl(decode(im[1]), r.url);
+  }
+  dbg.head = head;
   return {
-    title: found.title, author: pick(t, ['作者']), translator: pick(t, ['譯者']),
-    publisher: pick(t, ['出版者', '出版社']), pubdate: normDate(pick(t, ['出版年月', '出版日期'])), cover: '', link: found.url
+    title: txt('書名'), author: txt('作者'), translator: '',
+    publisher: txt('出版者') || txt('出版社'), pubdate: nclDate(txt('日期')), cover, link: url
   };
 }
 
