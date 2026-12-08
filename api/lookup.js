@@ -90,29 +90,37 @@ function getInsecure(url, hops) {
   });
 }
 
-/* ---------- 博客來 ---------- */
-async function srcBooks(isbn, dbg) {
-  const s = await get('https://search.books.com.tw/search/query/key/' + isbn + '/cat/all');
-  dbg.searchStatus = s.status;
+/* ---------- 金石堂 ---------- */
+async function srcKingstone(isbn, dbg) {
+  const s = await get('https://www.kingstone.com.tw/search/key/' + isbn);
+  dbg.searchStatus = s.status; dbg.searchUrl = s.url;
   if (!s.ok) throw new Error('搜尋頁 HTTP ' + s.status);
-  const m = s.text.match(/(?:https?:)?\/\/www\.books\.com\.tw\/products\/([0-9A-Za-z]{8,})/);
-  if (!m) throw new Error('搜尋結果沒有商品連結（無此書或被擋）');
-  const pUrl = 'https://www.books.com.tw/products/' + m[1];
-  dbg.product = pUrl;
-  const p = await get(pUrl);
-  dbg.productStatus = p.status;
-  if (!p.ok) throw new Error('商品頁 HTTP ' + p.status);
-  const txt = textify(p.text);
-  let title = cleanTitle(metaContent(p.text, 'og:title'));
-  if (!title) { const h = p.text.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i); title = h ? cleanTitle(textify(h[1])) : ''; }
-  let cover = metaContent(p.text, 'og:image');
-  if (cover) cover = absUrl(cover, pUrl);
-  // 確認是同一本書：頁面文字要含此 ISBN
-  if (txt.indexOf(isbn) < 0) { dbg.isbnNotOnPage = true; throw new Error('商品頁的 ISBN 對不上，已略過以免帶入錯誤資料'); }
-  return {
-    title, author: pick(txt, ['作者']), translator: pick(txt, ['譯者']),
-    publisher: pick(txt, ['出版社']), pubdate: normDate(pick(txt, ['出版日期'])), cover, link: pUrl
-  };
+  const cands = [];
+  if (/\/basic\/\d+/.test(s.url)) cands.push(s.url);
+  for (const m of s.text.matchAll(/(?:https?:\/\/www\.kingstone\.com\.tw)?\/basic\/(\d{6,})/g)) {
+    const u = 'https://www.kingstone.com.tw/basic/' + m[1];
+    if (cands.indexOf(u) < 0) cands.push(u);
+  }
+  dbg.candidates = cands.slice(0, 5);
+  if (!cands.length) throw new Error('搜尋結果沒有商品連結（無此書或頁面結構不同）');
+  for (const pUrl of cands.slice(0, 4)) {
+    let p;
+    try { p = await get(pUrl); } catch (e) { continue; }
+    if (!p.ok) continue;
+    const txt = textify(p.text);
+    if (txt.indexOf(isbn) < 0 && p.text.indexOf(isbn) < 0) continue;   // 確認是同一本書，避免帶入推薦商品
+    let title = cleanTitle(metaContent(p.text, 'og:title'));
+    if (!title) { const h = p.text.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i); title = h ? cleanTitle(textify(h[1])) : ''; }
+    let cover = metaContent(p.text, 'og:image');
+    if (cover) cover = absUrl(cover, pUrl);
+    dbg.product = pUrl;
+    return {
+      title, author: pick(txt, ['作者']), translator: pick(txt, ['譯者']),
+      publisher: pick(txt, ['出版社']), pubdate: normDate(pick(txt, ['出版日期'])), cover, link: pUrl
+    };
+  }
+  dbg.isbnNotOnPage = true;
+  throw new Error('找不到 ISBN 相符的商品頁，已略過以免帶入錯誤資料');
 }
 
 /* ---------- 讀冊 ---------- */
@@ -241,7 +249,7 @@ async function srcNcl(isbn, dbg) {
   };
 }
 
-const SOURCES = { ncl: srcNcl, taaze: srcTaaze, books: srcBooks };
+const SOURCES = { ncl: srcNcl, taaze: srcTaaze, kingstone: srcKingstone };
 
 module.exports = async (req, res) => {
   const origin = process.env.ALLOW_ORIGIN || '*';           // 可在 Vercel 環境變數設成你的網站，例如 https://yourname.github.io
